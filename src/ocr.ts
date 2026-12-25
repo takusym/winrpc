@@ -68,19 +68,39 @@ export async function runOcr(imagePath: string, lang = "ch"): Promise<OcrResult>
   return { ok: true, boxes, text };
 }
 
-// ── warm worker (keeps the PaddleOCR model loaded for streaming) ──────────────
-// `python ocr.py --serve <lang>` loads the model once, then reads one image
-// path per stdin line and prints one JSON-array line per frame. Re-spawning per
-// frame would reload the model (seconds) — fatal for a poll loop.
-class OcrWorker {
-  private proc: ReturnType<typeof Bun.spawn>;
+// ── warm worker (keeps the PaddleOCR model loaded between images) ─────────────
+// `python ocr.py --serve <lang>` loads the model once, then answers one JSON line
+// per JSON line it reads. Re-spawning per image would reload the model (seconds).
+
+/** The worker is gone (it never started, exited, hung or was stopped); the next getOcrWorker() starts another. */
+export class OcrWorkerLost extends Error {}
+/** The worker did not answer in time and was killed. */
+export class OcrTimeout extends OcrWorkerLost {}
+
+export interface OcrWorkerLimits {
+  /** Loading the model, which the first run may have to download. */
+  startMs: number;
+  /** One image. */
+  requestMs: number;
+  /** Unused for this long, the worker exits and frees its RAM / GPU memory. */
+  idleMs: number;
+}
+const LIMITS: OcrWorkerLimits = { startMs: 10 * 60_000, requestMs: 2 * 60_000, idleMs: 2 * 60_000 };
+
+export class OcrWorker {
+  private proc;
   private reader: ReadableStreamDefaultReader<Uint8Array>;
   private buf = "";
   private dec = new TextDecoder();
   private queue: Promise<unknown> = Promise.resolve();
-  private ready: Promise<void>;
+  private ready: Promise<unknown>;
+  private limits: OcrWorkerLimits;
+  private pending = 0;
+  private idle?: ReturnType<typeof setTimeout>;
+  private lost?: OcrWorkerLost;
 
-  constructor(lang: string) {
+  constructor(lang: string, limits: Partial<OcrWorkerLimits> = {}) {
+    this.limits = { ...LIMITS, ...limits };
     const py = findPython();
     this.proc = Bun.spawn([py, OCR_PY, "--serve", lang], {
       stdin: "pipe",
@@ -88,16 +108,34 @@ class OcrWorker {
       stderr: "inherit",
       cwd: SCRIPT_DIR,
       env: { ...process.env, PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: "True" },
+      onExit: (_, code, signal) => { this.stop(new OcrWorkerLost(`ocr worker exited (${signal ?? `code ${code}`})`)); },
     });
-    this.reader = (this.proc.stdout as ReadableStream<Uint8Array>).getReader();
-    this.ready = this.readLine().then(() => undefined); // first line = readiness ([])
+    this.reader = this.proc.stdout.getReader();
+    this.ready = this.reply(this.limits.startMs).then((r) => {
+      if (r?.ready !== true) throw this.stop(new OcrWorkerLost("ocr worker sent an invalid reply"));
+    });
+    this.ready.catch(() => {}); // recognize() reports it
+    this.touch();
+  }
+
+  /** False once the process has ended or is being stopped. */
+  get alive(): boolean {
+    return !this.lost;
+  }
+
+  /** Put off the idle shutdown. */
+  touch() {
+    clearTimeout(this.idle);
+    if (this.pending > 0 || this.lost) return;
+    this.idle = setTimeout(() => this.kill(), this.limits.idleMs);
+    this.idle.unref();
   }
 
   private async readLine(): Promise<string> {
     let i: number;
     while ((i = this.buf.indexOf("\n")) < 0) {
       const { value, done } = await this.reader.read();
-      if (done) throw new Error("ocr worker stdout closed");
+      if (done) throw new OcrWorkerLost("ocr worker stdout closed");
       this.buf += this.dec.decode(value, { stream: true });
     }
     const line = this.buf.slice(0, i);
@@ -105,28 +143,87 @@ class OcrWorker {
     return line;
   }
 
-  /** OCR an image path through the warm process (serialized — one frame at a time). */
+  /**
+   * The next reply line. Anything but a reply in time ends the worker: a late or stray line would
+   * otherwise be taken for the answer to the next image.
+   */
+  private async reply(timeoutMs: number): Promise<any> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new OcrTimeout(`ocr worker did not answer in ${timeoutMs / 1000}s`)), timeoutMs);
+    });
+    try {
+      return JSON.parse(await Promise.race([this.readLine(), deadline]));
+    } catch (e) {
+      throw this.stop(e instanceof OcrWorkerLost ? e : new OcrWorkerLost("ocr worker sent an invalid reply"));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** OCR an image path through the warm process (serialized — one image at a time). */
   recognize(imagePath: string): Promise<OcrResult> {
+    this.pending += 1;
+    clearTimeout(this.idle);
     const run = async (): Promise<OcrResult> => {
       await this.ready;
-      (this.proc.stdin as { write(s: string): void; flush?(): void }).write(imagePath + "\n");
-      (this.proc.stdin as { flush?(): void }).flush?.();
-      const boxes = JSON.parse(await this.readLine()) as OcrBox[];
+      if (this.lost) throw new OcrWorkerLost(this.lost.message); // not this image's timeout
+      try {
+        this.proc.stdin.write(JSON.stringify({ path: imagePath }) + "\n");
+        await this.proc.stdin.flush();
+      } catch {
+        throw this.stop(new OcrWorkerLost("ocr worker stdin closed"));
+      }
+      const r = await this.reply(this.limits.requestMs);
+      if (typeof r?.error === "string") throw new Error(`OCR failed: ${r.error}`);
+      if (!Array.isArray(r?.boxes)) throw this.stop(new OcrWorkerLost("ocr worker sent an invalid reply"));
+      const boxes = r.boxes as OcrBox[];
       return { ok: true, boxes, text: boxes.map((b) => b.text).join("\n") };
     };
-    const next = this.queue.then(run, run);
+    const next = this.queue.then(run).finally(() => {
+      this.pending -= 1;
+      this.touch();
+    });
     this.queue = next.catch(() => undefined);
     return next;
   }
 
-  kill() { try { this.proc.kill(); } catch {} }
+  /** End the process; the first reason is the one every waiting and later request gets. */
+  private stop(reason: OcrWorkerLost): OcrWorkerLost {
+    if (!this.lost) {
+      this.lost = reason;
+      clearTimeout(this.idle);
+      try { this.proc.kill(); } catch {}
+    }
+    return this.lost;
+  }
+
+  kill() {
+    this.stop(new OcrWorkerLost("ocr worker stopped"));
+  }
 }
 
 const _workers = new Map<string, OcrWorker>();
+/** The warm worker for `lang`, started if there is none or the last one ended. */
 export function getOcrWorker(lang = "ch"): OcrWorker {
   let w = _workers.get(lang);
-  if (!w) { w = new OcrWorker(lang); _workers.set(lang, w); }
+  if (!w?.alive) { w = new OcrWorker(lang); _workers.set(lang, w); }
+  w.touch();
   return w;
+}
+
+/**
+ * OCR one image: through the warm worker, else in a process of its own as before (the worker could not
+ * start or died, or it could not read this image: the one-shot run then gives the full error). Not after a
+ * timeout: the one-shot run has no limit and would most likely hang on the same image.
+ */
+export async function ocrImage(imagePath: string, lang = "ch"): Promise<OcrResult> {
+  try {
+    return await getOcrWorker(lang).recognize(imagePath);
+  } catch (e) {
+    if (e instanceof OcrTimeout) throw e;
+    return runOcr(imagePath, lang);
+  }
 }
 
 // ── diff (appeared / disappeared text boxes between two frames) ───────────────

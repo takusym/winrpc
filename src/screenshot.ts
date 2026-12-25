@@ -1,9 +1,32 @@
 import { mkdirSync } from "fs";
+import { readdir, unlink } from "fs/promises";
 import { join } from "path";
 import { captureNative } from "./native-capture";
 import { runPowerShellFile } from "./powershell";
 
 const PS_DIR = join(import.meta.dir, "ps");
+
+/** Where captures and uploaded images go. Shared with other tools on Windows. */
+export const TMP_DIR = process.platform === "win32" ? "C:\\tmp" : "/tmp";
+
+/** A path of winrpc's own for one image; pruneImages() recognises the name. */
+export function ownImagePath(kind: "screenshot" | "ocr-input"): string {
+  return join(TMP_DIR, `${kind}-${Date.now()}-${crypto.randomUUID()}.png`);
+}
+
+// Only the exact names ownImagePath() makes: the directory holds other tools' files, and files a caller named.
+const OWN_IMAGE = /^(?:screenshot|ocr-input)-(\d{13})-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.png$/;
+const KEEP_IMAGES_MS = 24 * 60 * 60_000;
+const PRUNE_EVERY_MS = 60 * 60_000;
+let nextPrune = 0;
+
+/** Delete winrpc's own images older than a day (a client may read X-Screenshot-Path until then). */
+export async function pruneImages(dir = TMP_DIR, now = Date.now()): Promise<void> {
+  for (const name of await readdir(dir).catch(() => [])) {
+    const made = OWN_IMAGE.exec(name)?.[1];
+    if (made && now - Number(made) > KEEP_IMAGES_MS) await unlink(join(dir, name)).catch(() => {});
+  }
+}
 
 export interface ScreenshotOptions {
   /** Output PNG path. Defaults to a timestamped file under the temp dir. */
@@ -28,9 +51,12 @@ export interface ScreenshotOptions {
  * as a fallback for installations that lack the native binary.
  */
 export async function takeScreenshot(opts: ScreenshotOptions = {}): Promise<string> {
-  const tmpDir = process.platform === "win32" ? "C:\\tmp" : "/tmp";
-  mkdirSync(tmpDir, { recursive: true });
-  const dest = opts.outPath ?? join(tmpDir, `screenshot-${Date.now()}-${crypto.randomUUID()}.png`);
+  mkdirSync(TMP_DIR, { recursive: true });
+  const dest = opts.outPath ?? ownImagePath("screenshot");
+  if (Date.now() >= nextPrune) {
+    nextPrune = Date.now() + PRUNE_EVERY_MS;
+    void pruneImages(); // in the background: it must not delay the capture
+  }
 
   if (await captureNative(opts, dest)) return dest;
 

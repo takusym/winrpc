@@ -49,6 +49,19 @@ async function readReply(current: NonNullable<typeof worker>, timeout: number): 
   }
 }
 
+/**
+ * How this server takes screenshots, for its start-up log: a missing worker is otherwise only noticeable
+ * as slow captures.
+ */
+export function captureBackend(env: Record<string, string | undefined> = process.env, platform: string = process.platform): string {
+  if (platform !== "win32") return "none (Windows only)";
+  if (env.WINRPC_NO_NATIVE !== undefined) return "PowerShell (WINRPC_NO_NATIVE is set)";
+  const executable = env.WINRPC_CAPTURE_EXE ?? checkoutWorker;
+  return existsSync(executable)
+    ? `native worker (${executable})`
+    : `PowerShell, slower (no native worker at ${executable}; build it or set WINRPC_CAPTURE_EXE)`;
+}
+
 async function capture(options: ScreenshotOptions, dest: string): Promise<boolean> {
   if (process.platform !== "win32" || process.env.WINRPC_NO_NATIVE !== undefined || unavailable) {
     return false;

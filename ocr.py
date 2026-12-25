@@ -3,9 +3,12 @@
 
 Usage:
   python ocr.py <image_path> [lang=ch]   one-shot: print one JSON array, exit
-  python ocr.py --serve [lang=ch]        warm worker: keep model loaded, read
-                                          one image path per stdin line, print
-                                          one JSON array per line (flushed)
+  python ocr.py --serve [lang=ch]        warm worker: keep model loaded. Prints
+                                          {"ready": true} once it is, then reads
+                                          one {"path": ...} per stdin line and
+                                          prints one reply per line (flushed):
+                                          {"boxes": [...]} or {"error": "..."}
+                                          (JSON in UTF-8 both ways)
 
 Output box shape: {text, confidence, x1, y1, x2, y2} (pixel coords, no rotation).
 """
@@ -107,9 +110,10 @@ def recognize(ocr, ver, image_path):
     return boxes
 
 
-def emit(boxes):
+def emit(value):
     # Write UTF-8 bytes directly to dodge Windows CP1252 console encoding.
-    sys.stdout.buffer.write(json.dumps(boxes, ensure_ascii=False).encode("utf-8"))
+    # (A lone surrogate, e.g. from a path quoted in an error, becomes "?".)
+    sys.stdout.buffer.write(json.dumps(value, ensure_ascii=False).encode("utf-8", "replace"))
     sys.stdout.buffer.write(b"\n")
     sys.stdout.buffer.flush()
 
@@ -118,23 +122,20 @@ def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "--serve":
         lang = sys.argv[2] if len(sys.argv) > 2 else "ch"
         ocr, ver = build_ocr(lang)
-        emit([])  # readiness signal: empty line once the model is loaded
+        emit({"ready": True})  # readiness signal: the model is loaded
         # readline() (not `for line in sys.stdin`) — the latter read-ahead-buffers
         # on a pipe and blocks until the buffer fills, so per-frame paths never
-        # get processed promptly.
+        # get processed promptly. Bytes (.buffer), as sys.stdin decodes with the
+        # Windows code page.
         while True:
-            line = sys.stdin.readline()
+            line = sys.stdin.buffer.readline()
             if not line:
                 break  # stdin closed
-            path = line.strip()  # one image path per line
-            if not path:
-                continue
             try:
-                emit(recognize(ocr, ver, path))
+                reply = {"boxes": recognize(ocr, ver, json.loads(line.decode("utf-8"))["path"])}
             except Exception as e:
-                sys.stderr.write(f"ocr-serve error: {e}\n")
-                sys.stderr.flush()
-                emit([])
+                reply = {"error": f"{type(e).__name__}: {e}"}
+            emit(reply)
         return
 
     if len(sys.argv) < 2:

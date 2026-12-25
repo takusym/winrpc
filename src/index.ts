@@ -26,10 +26,12 @@ const updateLog = (text: string) => text.split("\n").map((line) => `[update] ${l
 async function serve(host: string, port: number) {
   const { makeApp } = await import("./server");
   const { printTokenBanner } = await import("./auth");
+  const { captureBackend } = await import("./native-capture");
   makeApp().listen({ hostname: host, port }, () => {
     console.log(`winrpc listening on http://${host}:${port}`);
     console.log(`  AHK_TEMPLATES_DIR=${process.env.AHK_TEMPLATES_DIR ?? "<cwd>/ahk"}`);
     console.log(`  Platform: ${process.platform}  PID: ${process.pid}`);
+    console.log(`  Screenshots: ${captureBackend()}`);
     printTokenBanner(host, port);
     // The server runs for days: it looks for a newer winrpc once a day and logs each new notice once.
     // It never installs or restarts by itself; the clients that drive it would lose it mid-flow.
