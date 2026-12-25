@@ -19,6 +19,13 @@ $port       = if ($env:WINRPC_PORT)    { $env:WINRPC_PORT }    else { "12376" }
 $logFile    = "C:\tmp\winrpc-serve-loop.log"
 $pollInterval = 15
 
+# Seconds to wait before the next start. A requested restart (POST /redeploy
+# exits with code 2) and an upstream change don't wait for long; a server that
+# keeps ending soon after its start waits longer each time (2, 4, 8 ... 60), so
+# a crash loop neither floods the remote nor rotates the useful logs away.
+$minUptime = 60
+$quickExits = 0
+
 function Log($msg) {
     $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     "$ts $msg" | Tee-Object -FilePath $logFile -Append
@@ -63,11 +70,15 @@ while ($true) {
     $outLog = "C:\tmp\winrpc-serve-$runStamp.log"
     $errLog = "C:\tmp\winrpc-serve-$runStamp.err.log"
     $env:PORT = $port
+    $startedAt = Get-Date
     $p = Start-Process -FilePath $bun `
         -ArgumentList "src/index.ts" `
         -WorkingDirectory $winrpcDir -PassThru -NoNewWindow `
         -RedirectStandardOutput $outLog `
         -RedirectStandardError  $errLog
+    # Windows PowerShell 5.1 leaves ExitCode empty unless the handle was opened
+    # while the process was running.
+    $null = $p.Handle
     Log "winrpc PID: $($p.Id) out=$outLog err=$errLog"
     # Keep only the 10 most-recent per-run logs.
     Get-ChildItem "C:\tmp\winrpc-serve-*.log" -ErrorAction SilentlyContinue |
@@ -75,8 +86,8 @@ while ($true) {
         Remove-Item -Force -ErrorAction SilentlyContinue
 
     $upstreamChanged = $false
-    while (!$p.HasExited) {
-        Start-Sleep $pollInterval
+    # Waits up to $pollInterval, and returns at once when the server exits.
+    while (-not $p.WaitForExit($pollInterval * 1000)) {
         try {
             $lsRemoteLine = (git ls-remote origin refs/heads/main 2>$null) -split "`t" | Select-Object -First 1
             $remoteRev = $lsRemoteLine.Trim()
@@ -91,7 +102,15 @@ while ($true) {
 
     try { $p.WaitForExit() } catch {}
     $exitCode = $p.ExitCode
-    Log "winrpc exited (code=$exitCode, upstreamChanged=$upstreamChanged), restarting in 2s"
+    $uptime = ((Get-Date) - $startedAt).TotalSeconds
+    if ($exitCode -eq 2 -and $uptime -ge 5) {
+        $quickExits = 0; $delay = 0
+    } elseif ($upstreamChanged -or $uptime -ge $minUptime) {
+        $quickExits = 0; $delay = 2
+    } else {
+        $quickExits++; $delay = [Math]::Min(60, [Math]::Pow(2, $quickExits))
+    }
+    Log "winrpc exited (code=$exitCode, upstreamChanged=$upstreamChanged), restarting in $($delay)s"
     # Inline the last 20 lines of stderr/stdout into the supervisor log so
     # crashes are visible without hunting for the per-run file.
     if (Test-Path $errLog) {
@@ -102,5 +121,5 @@ while ($true) {
         $tail = Get-Content $outLog -Tail 10 -ErrorAction SilentlyContinue
         if ($tail) { Log "--- stdout tail ---"; $tail | ForEach-Object { Log "  $_" } }
     }
-    Start-Sleep 2
+    Start-Sleep $delay
 }

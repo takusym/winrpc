@@ -30,8 +30,9 @@ import { AsyncLocalStorage } from "async_hooks";
 import { Elysia, t } from "elysia";
 import { runAhk, ahkTemplate } from "./ahk";
 import { runPowerShellInline } from "./powershell";
-import { takeScreenshot } from "./screenshot";
-import { runOcr, getOcrWorker, diffBoxes, type OcrBox } from "./ocr";
+import { unlink } from "fs/promises";
+import { ownImagePath, takeScreenshot } from "./screenshot";
+import { diffBoxes, getOcrWorker, ocrImage, OcrWorkerLost, type OcrBox } from "./ocr";
 import { readLockState, forceUnlockUi, acquireUiLock, keepAlive } from "./ui-lock";
 import { acquireLease, activeLease, dropLease, gate, isHolder, leaseGuards, releaseLease, renewLease } from "./lease";
 import { checkAuth } from "./auth";
@@ -300,6 +301,7 @@ export function makeApp() {
       // Body: raw PNG/JPEG bytes  OR  JSON {path: "C:\\..."}
       const contentType = request.headers.get("content-type") ?? "";
       let imagePath: string;
+      let uploaded = false;
       if (contentType.includes("application/json")) {
         const body = await request.json() as { path?: string };
         if (!body.path) return Response.json({ ok: false, error: "missing path" }, { status: 400 });
@@ -307,14 +309,17 @@ export function makeApp() {
       } else {
         // Save uploaded image bytes to a temp file
         const buf = await request.arrayBuffer();
-        imagePath = `C:\\tmp\\ocr-input-${Date.now()}.png`;
+        imagePath = ownImagePath("ocr-input");
         await Bun.write(imagePath, buf);
+        uploaded = true;
       }
       try {
-        const result = await runOcr(imagePath, lang ?? "ch");
+        const result = await ocrImage(imagePath, lang ?? "ch");
         return result;
       } catch (e: any) {
         return Response.json({ ok: false, error: redactSecrets(e?.message ?? String(e)) }, { status: 500 });
+      } finally {
+        if (uploaded) await unlink(imagePath).catch(() => {}); // never a file the caller named
       }
     }, { query: t.Object({ lang: t.Optional(t.String()) }) })
     .get("/ocr-stream", ({ query: { window, process: proc, crop, lang, interval, maxw }, request }) => {
@@ -323,7 +328,8 @@ export function makeApp() {
       //   data: - x1 y1 x2 y2 "text"   (box disappeared)
       // Uses a warm OCR worker (model stays loaded) and passive capture
       // (foreground=0) so it doesn't steal focus from the live game.
-      const worker = getOcrWorker(lang ?? "en");
+      const ocrLang = lang ?? "en";
+      getOcrWorker(ocrLang); // starts loading the model
       const shotOpts = {
         window, process: proc, crop, foreground: false,
         maxWidth: maxw ? parseInt(maxw, 10) : undefined,
@@ -331,21 +337,44 @@ export function makeApp() {
       const tickMs = interval ? parseInt(interval, 10) : 400;
       const enc = new TextEncoder();
       let prev: OcrBox[] = [];
+      let prevFrame: bigint | number | undefined; // hash of the last frame that was read
+      let lost = 0; // workers lost in a row
       const stream = new ReadableStream({
         async start(controller) {
           const send = (s: string) => controller.enqueue(enc.encode(s));
-          send(`event: ready\ndata: ocr-stream lang=${lang ?? "en"} interval=${tickMs}ms\n\n`);
+          const sendError = (e: unknown) => send(`event: error\ndata: ${redactSecrets(String(e)).replace(/\n/g, " ")}\n\n`);
+          send(`event: ready\ndata: ocr-stream lang=${ocrLang} interval=${tickMs}ms\n\n`);
           try {
             while (!request.signal.aborted) {
               let path: string;
               try {
                 path = await takeScreenshot(shotOpts);
               } catch (e) {
-                send(`event: error\ndata: ${String(e).replace(/\n/g, " ")}\n\n`);
+                sendError(e);
                 await Bun.sleep(tickMs);
                 continue;
               }
-              const { boxes } = await worker.recognize(path);
+              let boxes: OcrBox[];
+              try {
+                // Per tick: also keeps the worker warm while nothing changes, and replaces one that died.
+                const worker = getOcrWorker(ocrLang);
+                const frame = Bun.hash(await Bun.file(path).arrayBuffer());
+                if (frame === prevFrame) {
+                  await Bun.sleep(tickMs);
+                  continue;
+                }
+                ({ boxes } = await worker.recognize(path));
+                prevFrame = frame;
+                lost = 0;
+              } catch (e) {
+                sendError(e);
+                lost = e instanceof OcrWorkerLost ? lost + 1 : 0;
+                if (lost >= 3) break; // it can't run here: don't keep starting it
+                await Bun.sleep(tickMs);
+                continue;
+              } finally {
+                await unlink(path).catch(() => {});
+              }
               const { added, removed } = diffBoxes(prev, boxes);
               // Row context: other boxes on the same line (y-center within
               // tolerance), left→right — so "39%" reads as its whole field/row.
@@ -362,7 +391,7 @@ export function makeApp() {
               prev = boxes;
               await Bun.sleep(tickMs);
             }
-          } catch { /* client gone / worker died */ }
+          } catch { /* client gone */ }
           finally { try { controller.close(); } catch {} }
         },
       });

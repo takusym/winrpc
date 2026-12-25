@@ -21,6 +21,8 @@ mod args;
 mod cli_table;
 mod client;
 mod dotenv;
+#[cfg(any(windows, test))]
+mod downscale;
 mod help;
 mod http;
 mod js_fallback;

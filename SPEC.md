@@ -97,7 +97,9 @@ Returns `{ ok, stdout, stderr, exitCode }`.
 ### `POST /screenshot`
 
 Capture a PNG. Returns `image/png` bytes with `X-Screenshot-Path` header
-pointing at the on-disk temp file.
+pointing at the on-disk temp file. The server deletes its own temp images
+(`screenshot-<ms>-<uuid>.png`, `ocr-input-<ms>-<uuid>.png`) once they are
+older than 24 hours; copy a file to keep it longer.
 
 Query (all optional):
 
@@ -124,6 +126,11 @@ Run OCR on an image.
 - Body: raw image bytes, **or** JSON `{ "path": "C:\\..." }`.
 - Query: `lang` (default `ch`).
 - Returns OCR result JSON.
+
+A warm worker per language keeps the model loaded and exits after 2 minutes
+without a request. If it cannot start or read the image, the request runs in a
+process of its own. Uploaded bytes are deleted once read; a file named by
+`path` is never deleted.
 
 ### `POST /redeploy`
 

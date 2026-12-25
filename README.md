@@ -115,7 +115,10 @@ bun src/index.ts
 The Windows Rust binary uses a hidden, persistent capture worker. For
 `bun src/index.ts` from a checkout, build it first with
 `cargo build --release --locked --manifest-path rs/Cargo.toml`. The server
-uses PowerShell capture when the worker is unavailable.
+uses PowerShell capture when the worker is unavailable. The `Screenshots:`
+line it prints at startup says which one it uses. If the binary is elsewhere,
+set `WINRPC_CAPTURE_EXE` to it; the worker captures physical pixels, so on a
+scaled display image sizes and pixel crops can differ from PowerShell's.
 
 Desktop capture uses native `BitBlt` and Rust PNG encoding by default. Set
 `WINRPC_CAPTURE_WGC=1` to use Windows Graphics Capture for windows. Windows

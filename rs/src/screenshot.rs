@@ -1,8 +1,5 @@
-use image::{
-    codecs::png::PngEncoder,
-    imageops::{self, FilterType},
-    ExtendedColorType, ImageEncoder, RgbImage,
-};
+use crate::downscale::downscale;
+use image::{codecs::png::PngEncoder, imageops, ExtendedColorType, ImageEncoder, RgbImage};
 use serde::Deserialize;
 use std::{
     fs::File,
@@ -135,7 +132,7 @@ fn capture(
             let height = (f64::from(frame.height()) * f64::from(width) / f64::from(frame.width()))
                 .round_ties_even()
                 .max(1.0) as u32;
-            frame = imageops::resize(&frame, width, height, FilterType::CatmullRom);
+            frame = downscale(&frame, width, height)?;
         }
     }
 
