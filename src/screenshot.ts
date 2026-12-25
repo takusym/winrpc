@@ -1,5 +1,6 @@
 import { mkdirSync } from "fs";
 import { join } from "path";
+import { captureNative } from "./native-capture";
 import { runPowerShellFile } from "./powershell";
 
 const PS_DIR = join(import.meta.dir, "ps");
@@ -23,14 +24,15 @@ export interface ScreenshotOptions {
  * Capture the full primary screen, or a specific window if `window`/`process`
  * is given. Returns the saved PNG path.
  *
- * The actual capture logic lives in src/ps/screenshot-screen.ps1 and
- * src/ps/screenshot-window.ps1; this just resolves the destination path and
- * invokes the right script with named args.
+ * Uses the native Windows worker when available, with the PowerShell scripts
+ * as a fallback for installations that lack the native binary.
  */
 export async function takeScreenshot(opts: ScreenshotOptions = {}): Promise<string> {
   const tmpDir = process.platform === "win32" ? "C:\\tmp" : "/tmp";
   mkdirSync(tmpDir, { recursive: true });
-  const dest = opts.outPath ?? `${tmpDir}\\screenshot-${Date.now()}.png`;
+  const dest = opts.outPath ?? join(tmpDir, `screenshot-${Date.now()}-${crypto.randomUUID()}.png`);
+
+  if (await captureNative(opts, dest)) return dest;
 
   let r: Awaited<ReturnType<typeof runPowerShellFile>>;
   if (opts.window || opts.process) {

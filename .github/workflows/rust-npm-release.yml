@@ -1,0 +1,218 @@
+# Builds the Rust `winrpc` binary for every platform, proves on Linux,
+# macOS and Windows that it behaves like src/index.ts, packs it together
+# with the TypeScript the package ships, and checks on Linux, macOS and
+# Windows (x64 and arm64) that `bun i -g` / `npm i -g` gives a working
+# `winrpc` command.
+#
+# A pull request, and a run started by hand with `publish` off, stop there:
+# nothing is published and nothing is tagged. Only a run started by hand on
+# main (Actions → rust-npm-release → Run workflow, branch main) with a
+# `version` and `publish` on publishes, and only after cargo test, the parity
+# proof and the install test on every platform have passed: the six platform
+# builds as winrpc@<version>-<platform> first, then winrpc@<version> itself.
+# `verify` then installs that from npm on every platform and runs it again.
+# With `publish` on in a run on any other branch or tag, nothing is published
+# and the run fails to say so.
+#
+# Publishing without a token (npm trusted publishing) needs a one-time setup
+# on npmjs.com: package → Settings → Trusted Publisher → GitHub Actions,
+# snomiao/winrpc, workflow rust-npm-release.yml. npm offers it only for a
+# package that already exists, so the first version is published with a token
+# or by hand. npm attaches provenance to every such publish and refuses it
+# unless package.json's `repository` is this repository, so package.json
+# names it.
+#
+# The pipeline lives in https://github.com/snomiao/rustify.
+
+name: rust-npm-release
+
+on:
+  pull_request:
+    # The TypeScript is listed too: the binary hands most commands to
+    # src/index.ts and is compared with it, so a change there has to be
+    # proven and install-tested again.
+    paths:
+      - "rs/**"
+      - "**.ts"
+      - "**.tsx"
+      - "**.mts"
+      - "**.cts"
+      - "**.js"
+      - "**.jsx"
+      - "**.mjs"
+      - "**.cjs"
+      - "package.json"
+      - ".gitattributes"
+      - ".github/workflows/rust-npm-release.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, without a leading v. Needed to publish; without it the build takes the version in rs/Cargo.toml."
+        required: false
+        type: string
+      npm_tag:
+        description: "npm dist-tag (latest, beta, ...)"
+        required: false
+        default: latest
+        type: string
+      publish:
+        description: "Publish to npm. Off = build, prove, pack and install-test only."
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  # What `cargo test` holds: the URL reader and the redaction against what
+  # bun records (rs/vectors.gen.mjs), and the JavaScript rules the port
+  # spells out. clippy with warnings as errors.
+  unit:
+    name: cargo test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --locked --manifest-path rs/Cargo.toml
+      - run: cargo clippy --release --locked --manifest-path rs/Cargo.toml -- -D warnings
+
+  build:
+    uses: snomiao/rustify/.github/workflows/rust-npm-build.yml@releases/v1
+    with:
+      manifest: rs/Cargo.toml
+      bins: winrpc
+      version: ${{ inputs.version }}
+      npm-tag: ${{ inputs.npm_tag || 'latest' }}
+      # Only --help is the check: plain `winrpc` is `winrpc serve`, which
+      # starts a server and writes a token to ./.env.local, and the client
+      # commands contact a winrpc server. (--version is no use either:
+      # installed with bun, yargs cannot find the package and prints
+      # "unknown".)
+      smoke: winrpc --help
+      smoke-expect: Start the winrpc server
+      # Proof that the binary behaves like the TypeScript, on Linux x64,
+      # macOS arm64 and Windows x64, each with the binary just built for it:
+      # rs/parity/proof.sh checks that the cases file, the recorded vectors
+      # and the command table are what their generators write (the last two
+      # with this bun and yargs),
+      # then runs side by side the parity cases (rs/parity.json), every one
+      # behind a stand-in winrpc server on 127.0.0.1, some on ::1 as well
+      # (rs/parity/with-mock.mjs; no case reaches a real server, runs
+      # AutoHotkey or starts `serve`; the `room: …` cases print into a real
+      # pipe that is read once the command has ended, as bun loses what a
+      # pipe has no room for):
+      # TypeScript against the binary (WINRPC_PACKAGE_ROOT lets it hand back
+      # what it does not answer); the binary against a stand-in package,
+      # where exactly the cases marked `handback` for that system may reach
+      # the JavaScript; and on Linux and macOS the comparison again on a
+      # terminal. On macOS and Windows also cargo test (Linux has the job
+      # above).
+      parity-timeout-minutes: 60
+      parity-platforms: '["linux-x64", "darwin-arm64", "win32-x64"]'
+      parity: >-
+        bun install
+        && sh rs/parity/proof.sh "$RUSTIFY_PARITY" "$RUSTIFY_BIN_DIR/winrpc"
+      # After installing, on every platform, each line marked with who has
+      # to answer it there. The help pages, the usage errors and the client's
+      # refusals before it sends anything are the binary's own; a connection
+      # that fails goes back, as bun names it in words of its own on each
+      # system. Port 9 of 127.0.0.1 is taken to be closed: nothing leaves
+      # the machine.
+      smoke-extra: |
+        [native] winrpc --help => Start the winrpc server
+        [native] winrpc serve --help => --host
+        [native] winrpc ahk-repl --help => Pipe stdin lines to a target winrpc server
+        [native] winrpc lock --help => UI lock / lease
+        [native] winrpc tray --help => Show a system-tray icon
+        [2] [native] winrpc lock => error: provide <url> / --url or set WINRPC_URL
+        [2] [native] winrpc lock --url notaurl => error: invalid URL: notaurl
+        [2] [native] winrpc lock acquire --url http://127.0.0.1:9 => error: lock acquire needs --owner
+        [2] [native] winrpc ahk-repl => error: provide <url> / --url or set WINRPC_URL
+        [1] [handback] winrpc lock --url http://127.0.0.1:9 => error: cannot reach winrpc at http://127.0.0.1:9 (/lock):
+        [1] [handback] winrpc lock acquire --owner smoke --url http://127.0.0.1:9 => error: cannot reach winrpc at http://127.0.0.1:9 (/lock/acquire):
+        [1] [native] winrpc frobnicate => Unknown argument: frobnicate
+        [1] [native] winrpc lock frob => Argument: action, Given: "frob"
+        [native] winrpc lock show help => winrpc lock [action] [lease]
+        [native] winrpc upgrade --help => winrpc upgrade
+      # On a machine with node and no bun (the launcher starts with
+      # `#!/usr/bin/env node`): the binary answers these itself. What it hands
+      # back to src/index.ts, which is TypeScript and runs on bun only, says so.
+      smoke-node-only: |
+        winrpc --help => Start the winrpc server
+        [native] winrpc serve --help => --host
+        [2] [native] winrpc lock => error: provide <url> / --url or set WINRPC_URL
+        [1] [native] winrpc frobnicate => Unknown argument: frobnicate
+        [127] [handback] winrpc lock --url http://127.0.0.1:9 => winrpc needs bun for lock: https://bun.sh
+
+  # Only in a run started by hand on main with `publish` on, and only once
+  # cargo test and the whole build (every platform's binary, the parity proof,
+  # the pack and the install test everywhere) have passed. It publishes the
+  # packages the build packed in this run: the platform builds first, winrpc
+  # last. npm's trusted publisher can be limited to a GitHub environment but
+  # not to a branch, so the branch is checked here.
+  publish:
+    needs: [unit, build]
+    if: inputs.publish == true && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing and provenance, no stored token
+    steps:
+      # Without the input the build took the version in rs/Cargo.toml
+      # (0.0.0), and an npm version cannot be published twice.
+      - name: Check that a version was given
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ -z "$VERSION" ]; then echo "::error::publishing needs the version input"; exit 1; fi
+          echo "Publishing winrpc $VERSION"
+      - uses: snomiao/rustify/actions/publish@releases/v1
+
+  # `publish` switched on in a run on another branch or a tag: publish is
+  # skipped, and this fails the run so that the skip is not taken for a
+  # release.
+  publish-off-main:
+    name: publish refused off main
+    if: inputs.publish == true && github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          REF: ${{ github.ref }}
+        run: |
+          echo "::error::publish is on, but this run is on $REF. winrpc is published only from main; nothing was published."
+          exit 1
+
+  # The install test again, against npm itself. Keep these lines the same as
+  # the build's.
+  verify:
+    needs: [build, publish]
+    uses: snomiao/rustify/.github/workflows/rust-npm-verify.yml@releases/v1
+    with:
+      smoke: winrpc --help
+      smoke-expect: Start the winrpc server
+      smoke-extra: |
+        [native] winrpc --help => Start the winrpc server
+        [native] winrpc serve --help => --host
+        [native] winrpc ahk-repl --help => Pipe stdin lines to a target winrpc server
+        [native] winrpc lock --help => UI lock / lease
+        [native] winrpc tray --help => Show a system-tray icon
+        [2] [native] winrpc lock => error: provide <url> / --url or set WINRPC_URL
+        [2] [native] winrpc lock --url notaurl => error: invalid URL: notaurl
+        [2] [native] winrpc lock acquire --url http://127.0.0.1:9 => error: lock acquire needs --owner
+        [2] [native] winrpc ahk-repl => error: provide <url> / --url or set WINRPC_URL
+        [1] [handback] winrpc lock --url http://127.0.0.1:9 => error: cannot reach winrpc at http://127.0.0.1:9 (/lock):
+        [1] [handback] winrpc lock acquire --owner smoke --url http://127.0.0.1:9 => error: cannot reach winrpc at http://127.0.0.1:9 (/lock/acquire):
+        [1] [native] winrpc frobnicate => Unknown argument: frobnicate
+        [1] [native] winrpc lock frob => Argument: action, Given: "frob"
+        [native] winrpc lock show help => winrpc lock [action] [lease]
+        [native] winrpc upgrade --help => winrpc upgrade
+      # On a machine with node and no bun (the launcher starts with
+      # `#!/usr/bin/env node`): the binary answers these itself. What it hands
+      # back to src/index.ts, which is TypeScript and runs on bun only, says so.
+      smoke-node-only: |
+        winrpc --help => Start the winrpc server
+        [native] winrpc serve --help => --host
+        [2] [native] winrpc lock => error: provide <url> / --url or set WINRPC_URL
+        [1] [native] winrpc frobnicate => Unknown argument: frobnicate
+        [127] [handback] winrpc lock --url http://127.0.0.1:9 => winrpc needs bun for lock: https://bun.sh

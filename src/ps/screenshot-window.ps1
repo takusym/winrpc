@@ -72,7 +72,11 @@ if ($ProcName -ne "") {
 $h = [WinShot]::Find([int]$procId, $TitleMatch)
 if ($h -eq [IntPtr]::Zero) { Write-Host "screenshot-err:window-not-found"; exit 1 }
 
-if ([WinShot]::IsIconic($h)) { [WinShot]::ShowWindow($h, 9) | Out-Null; Start-Sleep -Milliseconds 400 }
+if ([WinShot]::IsIconic($h)) {
+    if (-not $Foreground) { Write-Host "screenshot-err:window-minimized"; exit 1 }
+    [WinShot]::ShowWindow($h, 9) | Out-Null
+    Start-Sleep -Milliseconds 400
+}
 if ($Foreground) { [WinShot]::SetForegroundWindow($h) | Out-Null; Start-Sleep -Milliseconds 300 }
 
 $r = New-Object WinShot+RECT

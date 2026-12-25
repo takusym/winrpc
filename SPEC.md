@@ -23,6 +23,7 @@ Environment variables (Bun auto-loads `./.env.local` and `./.env`):
 | `AHK_EXE` | `C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe` | AutoHotkey v2 binary path. |
 | `AHK_TEMPLATES_DIR` | `<cwd>/ahk` | Directory of `*.template.ahk` / `*.ahk` templates. |
 | `IM_UI_LOCK_PATH` | `$TMPDIR/im-ui.lock` | Cross-process UI lock file. |
+| `WINRPC_CAPTURE_WGC` | `_unset_` | Set to `1` to use Windows Graphics Capture for windows, with a desktop-copy fallback. |
 
 ### First-run token
 
@@ -49,13 +50,19 @@ Invalid/missing token → `401 Unauthorized` with
 
 Base URL: `http://<host>:<port>`.
 
+Every response to a request that passed the token check carries `X-Winrpc-Version` (the winrpc
+version, `+checkout` added when the server runs from a checkout) and `X-Winrpc-Protocol` (the protocol
+number, now `1`). A request without a valid token gets neither: not its 401, not `/health`. Clients
+send the same two headers for themselves; the server does not act on them (README "Versions").
+
 ### `GET /health`
 
-Unauthenticated. Returns `{ ok: true, uptime, pid }`.
+Unauthenticated. Returns `{ ok: true, uptime, pid }`; to a request with a valid token also
+`version` and `protocol`.
 
 ### `GET /version`
 
-Returns package version.
+Returns `{ commit, platform, node, version, protocol }`.
 
 ### `GET /lock` / `POST /lock/force-unlock`
 
@@ -98,14 +105,17 @@ Query (all optional):
   (case-insensitive).
 - `process` — capture only the window owned by a process of this name
   (e.g. `OxygenNotIncluded`).
-- `foreground` — `0`/`false` to skip bringing the target window to the
-  foreground (default: brings it forward and restores if minimized).
+- `foreground` — `0`/`false` to leave the target's focus and window state alone.
+  A minimized target then fails with `window-minimized`. By default, the
+  server restores minimized targets and brings them to the foreground.
 
-With no `window`/`process`, captures the full primary screen. Window capture
-uses `CopyFromScreen` over the window's DWM extended-frame bounds (works for
-GPU-rendered apps/games where `PrintWindow` returns black), so the window must
-be visible/unoccluded — hence the default foreground bring-up. Window captures
-are serialized through the UI lock (they change focus).
+With no `window`/`process`, captures the full primary screen. The hidden Rust
+worker encodes PNGs and normally uses `BitBlt` over the window's DWM frame
+bounds. That path requires the window to be visible and unoccluded.
+`WINRPC_CAPTURE_WGC=1` enables a warm Windows Graphics Capture session for
+window requests. If the session cannot supply a fresh frame, the worker reads
+the desktop. Installations without the worker use hidden PowerShell capture.
+Window captures are serialized through the UI lock.
 
 ### `POST /ocr`
 

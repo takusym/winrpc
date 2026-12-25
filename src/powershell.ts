@@ -33,7 +33,7 @@ export async function runPowerShellFile(
   const timeout = opts.timeout ?? 60_000;
   const proc = Bun.spawn(
     ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath, ...args],
-    { stdout: "pipe", stderr: "pipe" },
+    { stdout: "pipe", stderr: "pipe", windowsHide: true },
   );
   const timer = setTimeout(() => proc.kill(), timeout);
   const [stdout, stderr, exitCode] = await Promise.all([

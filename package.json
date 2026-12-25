@@ -2,6 +2,11 @@
   "name": "winrpc",
   "version": "0.1.0",
   "description": "Windows desktop automation RPC server — AHK v2 eval, PowerShell execution, screenshot, and cross-process UI lock.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/snomiao/winrpc.git"
+  },
   "bin": {
     "winrpc": "./src/index.ts"
   },
@@ -11,10 +16,18 @@
   },
   "dependencies": {
     "elysia": "^1.4.28",
+    "systray2": "^2.1.4",
     "yargs": "^18.0.0"
   },
   "devDependencies": {
     "@types/bun": "latest",
     "@types/yargs": "^17.0.35"
+  },
+  "rustify": {
+    "mode": "hybrid",
+    "bins": {
+      "winrpc": "winrpc"
+    },
+    "rootEnv": "WINRPC_PACKAGE_ROOT"
   }
 }

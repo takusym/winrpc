@@ -17,9 +17,14 @@ param(
     [string]$ScriptDir = $PSScriptRoot
 )
 
-$loopScript = Join-Path $ScriptDir "serve-loop.ps1"
+$taskDir = (Resolve-Path -LiteralPath $ScriptDir -ErrorAction Stop).Path
+$loopScript = Join-Path $taskDir "serve-loop.ps1"
+$launcher = Join-Path $taskDir "start-hidden.vbs"
 if (-not (Test-Path $loopScript)) {
     throw "serve-loop.ps1 not found at $loopScript"
+}
+if (-not (Test-Path $launcher)) {
+    throw "start-hidden.vbs not found at $launcher"
 }
 
 # Workgroup hosts report USERDOMAIN=WORKGROUP, which is not a resolvable
@@ -27,8 +32,9 @@ if (-not (Test-Path $loopScript)) {
 $domain = if ($env:USERDOMAIN -and $env:USERDOMAIN -ne "WORKGROUP") { $env:USERDOMAIN } else { $env:COMPUTERNAME }
 $userId = "$domain\$env:USERNAME"
 
-$action    = New-ScheduledTaskAction -Execute "powershell.exe" `
-                -Argument "-WindowStyle Hidden -ExecutionPolicy Bypass -File `"$loopScript`""
+$launchArgs = '//B //NoLogo "{0}" "{1}" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\serve-loop.ps1"' -f $launcher, $taskDir
+$action    = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\wscript.exe" `
+                -Argument $launchArgs -WorkingDirectory $taskDir
 $trigger   = New-ScheduledTaskTrigger -AtLogOn -User $userId
 $principal = New-ScheduledTaskPrincipal -UserId $userId `
                 -LogonType Interactive -RunLevel Highest
